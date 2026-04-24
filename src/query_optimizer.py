@@ -8,9 +8,19 @@ lightweight features, then selects the cheapest retrieval plan that meets a
 quality threshold. This mirrors how a database query optimizer estimates costs
 and selects execution plans.
 
-The lookup table is derived from profiling data produced by
-scripts/profile_retrieval_plans.py. It can be loaded from a JSON file or
-use built-in defaults.
+Two selection modes are supported:
+
+  1. Static lookup (75% goal): a JSON table maps query_type -> plan. Derived
+     from profiling data produced by scripts/profile_retrieval_plans.py.
+
+  2. Trained cost model (100% goal): a pair of Ridge regressors predict
+     (latency_ms, hit_rate_at_10) for each candidate plan given the query
+     features. The optimizer scores every non-reranked plan and picks the
+     one with the highest utility:  quality - lambda * (latency / baseline).
+     Trained by scripts/train_cost_model.py.
+
+The cost model is preferred when available; otherwise we fall back to the
+static lookup; otherwise we fall back to built-in defaults.
 """
 
 from __future__ import annotations
@@ -83,13 +93,12 @@ class QueryFeatures:
 
 def _normalize_token(token: str) -> str:
     """Cheap morphological normalization: strip common suffixes."""
-    # Handle plural/gerund forms so "transactions" matches "transaction"
     if token.endswith("ies"):
-        return token[:-3] + "y"   # properties -> property (not a DB keyword, but consistent)
+        return token[:-3] + "y"
     if token.endswith("ing"):
         return token[:-3]
     if token.endswith("tion"):
-        return token               # keep as-is: "transaction", "isolation"
+        return token
     if token.endswith("s") and len(token) > 3:
         return token[:-1]
     return token
@@ -106,8 +115,6 @@ def extract_features(query: str) -> QueryFeatures:
 
     content_tokens = [t for t in cleaned_tokens if t not in _STOPWORDS]
 
-    # Keyword density: fraction of content tokens that are known DB terms
-    # Use normalized forms so plurals/gerunds match the keyword set
     if content_tokens:
         db_hits = sum(
             1 for t in content_tokens
@@ -117,13 +124,9 @@ def extract_features(query: str) -> QueryFeatures:
     else:
         keyword_density = 0.0
 
-    # Term specificity: longer, rarer-looking tokens get higher scores
-    # This is a cheap proxy for IDF without needing corpus statistics
     specificity_scores = []
     for t in content_tokens:
-        # Heuristic: length-based specificity (short common words score low)
         length_score = min(1.0, len(t) / 10.0)
-        # Bonus for DB keywords (check both raw and normalized forms)
         is_db = t in _DB_KEYWORDS or _normalize_token(t) in _DB_KEYWORDS
         db_bonus = 0.3 if is_db else 0.0
         specificity_scores.append(length_score + db_bonus)
@@ -133,7 +136,6 @@ def extract_features(query: str) -> QueryFeatures:
         if specificity_scores else 0.0
     )
 
-    # Detect query intent from first content word
     first_word = cleaned_tokens[0] if cleaned_tokens else ""
     has_comparison = any(w in _COMPARISON_STARTERS for w in cleaned_tokens[:3])
     has_factual = first_word in _FACTUAL_STARTERS
@@ -149,26 +151,14 @@ def extract_features(query: str) -> QueryFeatures:
         has_explanation_starter=has_explanation,
     )
 
-    # Classify query type
     features.query_type = _classify_query(features)
     return features
 
 
 def _classify_query(features: QueryFeatures) -> str:
     """
-    Rule-based query classifier.
-
-    - keyword_heavy: High density of DB-specific terms (>= 0.4).
-      These queries contain enough specific vocabulary that BM25
-      keyword matching is highly effective.
-
-    - factual: Short queries starting with "what/who/which" with
-      moderate keyword density. Simple lookups where a single
-      retriever often suffices.
-
-    - semantic: Everything else — open-ended, comparative, or
-      explanatory queries where vector similarity adds the most
-      value.
+    Rule-based query classifier used both to bucket queries for the static
+    lookup and as a categorical feature for the trained cost model.
     """
     if features.keyword_density >= 0.4:
         return "keyword_heavy"
@@ -184,7 +174,7 @@ def _classify_query(features: QueryFeatures) -> str:
         return "semantic"
 
 
-# ── Plan selection ─────────────────────────────────────────────────────────
+# ── Plans and feature encoding ─────────────────────────────────────────────
 
 @dataclass
 class RetrievalPlan:
@@ -199,10 +189,7 @@ class RetrievalPlan:
         return [k for k, v in self.weights.items() if v > 0]
 
 
-# Default lookup table derived from profiling analysis.
-# Maps query_type -> plan configuration.
-# Key insight: keyword-heavy queries do well with BM25-only (fastest),
-# semantic queries need FAISS+BM25, factual queries use FAISS-only.
+# Default lookup used when no profiling artefact is supplied.
 _DEFAULT_LOOKUP: Dict[str, Dict] = {
     "keyword_heavy": {
         "name": "bm25_only",
@@ -224,42 +211,174 @@ _DEFAULT_LOOKUP: Dict[str, Dict] = {
     },
 }
 
+# Feature vector layout used by the trained cost model. The order is fixed
+# so that a saved model can be re-loaded independently of how the training
+# script orders things internally.
+QUERY_TYPES: List[str] = ["keyword_heavy", "semantic", "factual"]
+
+FEATURE_NAMES: List[str] = [
+    "token_count",
+    "content_token_count",
+    "keyword_density",
+    "avg_term_specificity",
+    "has_comparison_word",
+    "has_factual_starter",
+    "has_explanation_starter",
+    "qtype_keyword_heavy",
+    "qtype_semantic",
+    "qtype_factual",
+    "plan_w_faiss",
+    "plan_w_bm25",
+    "plan_w_index_keywords",
+    "plan_rerank",
+    "bias",
+]
+
+
+def feature_vector(features: QueryFeatures, plan_weights: Dict[str, float],
+                   plan_rerank: bool) -> List[float]:
+    """
+    Encode a (query, plan) pair into the fixed feature layout expected by
+    the trained cost model. Returns a plain Python list (numpy is optional
+    at inference time).
+    """
+    vec: List[float] = [
+        float(features.token_count),
+        float(features.content_token_count),
+        float(features.keyword_density),
+        float(features.avg_term_specificity),
+        1.0 if features.has_comparison_word else 0.0,
+        1.0 if features.has_factual_starter else 0.0,
+        1.0 if features.has_explanation_starter else 0.0,
+    ]
+    for qt in QUERY_TYPES:
+        vec.append(1.0 if features.query_type == qt else 0.0)
+    vec.append(float(plan_weights.get("faiss", 0.0)))
+    vec.append(float(plan_weights.get("bm25", 0.0)))
+    vec.append(float(plan_weights.get("index_keywords", 0.0)))
+    vec.append(1.0 if plan_rerank else 0.0)
+    vec.append(1.0)  # bias
+    return vec
+
+
+# ── Trained cost model ─────────────────────────────────────────────────────
+
+@dataclass
+class CostModel:
+    """
+    Pair of Ridge regressors predicting (latency_ms, hit_rate_at_10) from a
+    (query, plan) feature vector.
+
+    Serialized as JSON so it can be inspected by humans and loaded without
+    pickle security concerns.
+    """
+    latency_weights: List[float]
+    quality_weights: List[float]
+    feature_names: List[str]
+    candidate_plans: List[str]       # plans the optimizer is allowed to choose
+    latency_baseline_ms: float       # default-config latency used to normalize
+    quality_baseline: float          # default-config hit rate (reference)
+    lambda_: float                   # latency cost weight in utility
+    metrics: Dict[str, float]        # eval metrics stored for reporting
+
+    def predict(self, feature_vec: List[float]) -> Tuple[float, float]:
+        lat = sum(w * x for w, x in zip(self.latency_weights, feature_vec))
+        q = sum(w * x for w, x in zip(self.quality_weights, feature_vec))
+        # clip quality to [0, 1]; latency must be non-negative
+        lat = max(1.0, lat)
+        q = max(0.0, min(1.0, q))
+        return lat, q
+
+    def utility(self, latency_ms: float, quality: float) -> float:
+        """Utility to maximize. Higher is better."""
+        norm_lat = latency_ms / max(1.0, self.latency_baseline_ms)
+        return quality - self.lambda_ * norm_lat
+
+    def to_dict(self) -> Dict:
+        return {
+            "latency_weights": list(self.latency_weights),
+            "quality_weights": list(self.quality_weights),
+            "feature_names": list(self.feature_names),
+            "candidate_plans": list(self.candidate_plans),
+            "latency_baseline_ms": self.latency_baseline_ms,
+            "quality_baseline": self.quality_baseline,
+            "lambda": self.lambda_,
+            "metrics": dict(self.metrics),
+        }
+
+    @classmethod
+    def from_dict(cls, d: Dict) -> "CostModel":
+        return cls(
+            latency_weights=list(d["latency_weights"]),
+            quality_weights=list(d["quality_weights"]),
+            feature_names=list(d["feature_names"]),
+            candidate_plans=list(d["candidate_plans"]),
+            latency_baseline_ms=float(d["latency_baseline_ms"]),
+            quality_baseline=float(d["quality_baseline"]),
+            lambda_=float(d.get("lambda", 0.5)),
+            metrics=dict(d.get("metrics", {})),
+        )
+
+    def save(self, path: str) -> None:
+        pathlib.Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @classmethod
+    def load(cls, path: str) -> "CostModel":
+        with open(path, "r") as f:
+            return cls.from_dict(json.load(f))
+
+
+# ── Query optimizer ────────────────────────────────────────────────────────
 
 class QueryOptimizer:
     """
     Cost-based query optimizer that selects a retrieval plan based on
     query characteristics.
 
-    Analogous to a database query optimizer:
-      - extract_features() ~ column statistics / histograms
-      - _classify_query()  ~ cardinality estimation
-      - select_plan()      ~ plan enumeration + cost-based selection
-
     Usage:
-        optimizer = QueryOptimizer()
-        plan = optimizer.select_plan("What are the ACID properties?")
-        # plan.weights -> {"faiss": 0.0, "bm25": 1.0, "index_keywords": 0.0}
-        # plan.rerank -> False
+        # Static lookup (75% mode):
+        optimizer = QueryOptimizer()                          # built-in defaults
+        optimizer = QueryOptimizer(lookup_path="lookup.json") # profiling-derived
+
+        # Trained cost model (100% mode):
+        optimizer = QueryOptimizer(cost_model_path="cost_model.json")
+
+    When a cost model is supplied it takes precedence; the static lookup is
+    kept as a fallback for query types the trained model was not evaluated on.
     """
 
-    def __init__(self, lookup_path: Optional[str] = None):
-        """
-        Args:
-            lookup_path: Path to a lookup_table.json file generated by
-                         profile_retrieval_plans.py. If None, uses built-in
-                         defaults.
-        """
+    def __init__(
+        self,
+        lookup_path: Optional[str] = None,
+        cost_model_path: Optional[str] = None,
+        lambda_override: Optional[float] = None,
+    ):
+        # Static lookup (always loaded as fallback)
         if lookup_path and os.path.exists(lookup_path):
             self.lookup = self._load_lookup(lookup_path)
         else:
             self.lookup = _DEFAULT_LOOKUP
+
+        # Trained cost model (optional)
+        self.cost_model: Optional[CostModel] = None
+        self._plan_registry: Dict[str, Dict] = {}
+        if cost_model_path and os.path.exists(cost_model_path):
+            self.cost_model = CostModel.load(cost_model_path)
+            if lambda_override is not None:
+                self.cost_model.lambda_ = float(lambda_override)
+            self._plan_registry = self._load_plan_registry(self.cost_model.candidate_plans)
+        self.mode = "cost_model" if self.cost_model else "static_lookup"
+
+    # -- plan/lookup loading --------------------------------------------------
 
     @staticmethod
     def _load_lookup(path: str) -> Dict[str, Dict]:
         """Load a profiling-derived lookup table and convert plan names to configs."""
         from scripts.profile_retrieval_plans import PLANS
         with open(path, "r") as f:
-            raw = json.load(f)  # {query_type: plan_name}
+            raw = json.load(f)
 
         lookup = {}
         for qtype, plan_name in raw.items():
@@ -272,30 +391,71 @@ class QueryOptimizer:
                     "label": plan_def["label"],
                 }
             else:
-                # Fallback to default
                 lookup[qtype] = _DEFAULT_LOOKUP.get(qtype, _DEFAULT_LOOKUP["semantic"])
-
         return lookup
 
+    @staticmethod
+    def _load_plan_registry(plan_names: List[str]) -> Dict[str, Dict]:
+        """Pull weights/labels for each candidate plan from the profiling PLANS dict."""
+        from scripts.profile_retrieval_plans import PLANS
+        registry: Dict[str, Dict] = {}
+        for name in plan_names:
+            if name in PLANS:
+                registry[name] = {
+                    "name": name,
+                    "weights": PLANS[name]["weights"],
+                    "rerank": PLANS[name]["rerank"],
+                    "label": PLANS[name]["label"],
+                }
+        return registry
+
+    # -- selection ------------------------------------------------------------
+
     def select_plan(self, query: str) -> RetrievalPlan:
-        """
-        Classify a query and return the optimal retrieval plan.
-
-        Args:
-            query: The user's question string.
-
-        Returns:
-            RetrievalPlan with weights, rerank flag, and label.
-        """
+        """Classify a query and return the optimal retrieval plan."""
         features = extract_features(query)
-        plan_cfg = self.lookup.get(features.query_type, self.lookup.get("semantic", _DEFAULT_LOOKUP["semantic"]))
 
-        return RetrievalPlan(
-            name=plan_cfg["name"],
-            weights=plan_cfg["weights"],
-            rerank=plan_cfg["rerank"],
-            label=plan_cfg["label"],
+        if self.cost_model is not None and self._plan_registry:
+            name, cfg, _, _, _ = self._score_plans(features)
+            return RetrievalPlan(
+                name=cfg["name"], weights=cfg["weights"],
+                rerank=cfg["rerank"], label=cfg["label"],
+            )
+
+        # Static lookup fallback
+        plan_cfg = self.lookup.get(
+            features.query_type,
+            self.lookup.get("semantic", _DEFAULT_LOOKUP["semantic"]),
         )
+        return RetrievalPlan(
+            name=plan_cfg["name"], weights=plan_cfg["weights"],
+            rerank=plan_cfg["rerank"], label=plan_cfg["label"],
+        )
+
+    def _score_plans(self, features: QueryFeatures):
+        """
+        Score every candidate plan under the trained cost model.
+        Returns (best_name, best_cfg, best_util, pred_lat, pred_q) plus the
+        full breakdown is obtainable via score_all().
+        """
+        scores = self.score_all_plans(features)
+        best = max(scores, key=lambda s: s["utility"])
+        return best["name"], best["config"], best["utility"], best["latency_ms"], best["quality"]
+
+    def score_all_plans(self, features: QueryFeatures) -> List[Dict]:
+        """Predict latency/quality/utility for every candidate plan. Used by reports."""
+        if self.cost_model is None:
+            return []
+        out: List[Dict] = []
+        for name, cfg in self._plan_registry.items():
+            vec = feature_vector(features, cfg["weights"], cfg["rerank"])
+            lat, q = self.cost_model.predict(vec)
+            util = self.cost_model.utility(lat, q)
+            out.append({
+                "name": name, "config": cfg,
+                "latency_ms": lat, "quality": q, "utility": util,
+            })
+        return out
 
     def explain(self, query: str) -> str:
         """Return a human-readable explanation of the plan selection."""
@@ -305,6 +465,7 @@ class QueryOptimizer:
 
         lines = [
             f"Query: {query}",
+            f"  Mode: {self.mode}",
             f"  Type: {features.query_type}",
             f"  Features: {features.content_token_count} content tokens, "
             f"keyword_density={features.keyword_density:.2f}, "
@@ -313,4 +474,16 @@ class QueryOptimizer:
             f"  Retrievers: {', '.join(active)}",
             f"  Reranking: {'yes' if plan.rerank else 'no'}",
         ]
+
+        if self.cost_model is not None:
+            lines.append("  Candidate scores (utility = quality - λ·lat/baseline):")
+            rows = self.score_all_plans(features)
+            for row in sorted(rows, key=lambda r: r["utility"], reverse=True):
+                marker = "*" if row["name"] == plan.name else " "
+                lines.append(
+                    f"   {marker} {row['config']['label']:<25s} "
+                    f"lat={row['latency_ms']:6.1f}ms  "
+                    f"q={row['quality']:.3f}  "
+                    f"util={row['utility']:+.3f}"
+                )
         return "\n".join(lines)
