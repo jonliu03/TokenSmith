@@ -3,6 +3,9 @@ retriever.py
 
 Stores core retrieval logic using FAISS and BM25 scoring.
 It also contains helpers for loading artifacts and filtering chunks.
+
+Also exposes AdaptiveRetriever, the glue between the cost-based
+QueryOptimizer and the concrete retriever + ensemble-ranker stack.
 """
 
 from __future__ import annotations
@@ -11,7 +14,7 @@ import pathlib
 import os
 import pickle
 from abc import ABC, abstractmethod
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Tuple, Optional, Dict, Any, TYPE_CHECKING
 import nltk
 from nltk.stem import WordNetLemmatizer
 
@@ -21,6 +24,9 @@ from src.embedder import CachedEmbedder
 
 from src.config import RAGConfig
 from src.index_builder import preprocess_for_bm25
+
+if TYPE_CHECKING:
+    from src.query_optimizer import RetrievalPlan, QueryOptimizer
 
 
 # -------------------------- Embedder cache ------------------------------
@@ -279,3 +285,93 @@ class IndexKeywordRetriever(Retriever):
                 continue
             keywords.append(IndexKeywordRetriever._lemmatize_word(cleaned, lemmatizer))
         return keywords
+
+
+# -------------------------- Adaptive (plan-aware) retrieval ----------------
+
+class AdaptiveRetriever:
+    """
+    Applies a RetrievalPlan chosen by the cost-based QueryOptimizer.
+
+    It owns all physically-available retrievers (FAISS, BM25, IndexKeyword)
+    and, on each call, assembles the subset + weights that the plan dictates,
+    runs them, and fuses with a plan-specific EnsembleRanker. The optional
+    cross-encoder rerank step is controlled by plan.rerank and is carried out
+    by the caller (main.py) because it sits outside the retriever abstraction.
+
+    This moves the plan-execution logic out of main.py so the same code path
+    is used in chat mode, benchmarks, and the API server.
+    """
+
+    def __init__(
+        self,
+        retrievers: List["Retriever"],
+        cfg: RAGConfig,
+        optimizer: Optional["QueryOptimizer"] = None,
+    ):
+        self.retrievers_by_name: Dict[str, Retriever] = {r.name: r for r in retrievers}
+        self.cfg = cfg
+        self.optimizer = optimizer
+
+    def select_plan(self, query: str) -> "RetrievalPlan":
+        """Ask the optimizer which plan to use, or raise if none is attached."""
+        if self.optimizer is None:
+            raise RuntimeError(
+                "AdaptiveRetriever.select_plan called without a QueryOptimizer. "
+                "Instantiate AdaptiveRetriever(..., optimizer=QueryOptimizer(...))."
+            )
+        return self.optimizer.select_plan(query)
+
+    def retrieve(
+        self,
+        query: str,
+        chunks: List[str],
+        plan: Optional["RetrievalPlan"] = None,
+        pool_size: Optional[int] = None,
+    ) -> Tuple[List[int], List[float], Dict[str, Dict[int, float]], "RetrievalPlan"]:
+        """
+        Execute the plan's retrievers, fuse with plan weights, filter to top-k.
+
+        Returns:
+          topk_idxs      : list of chunk indices (post-filter, length <= cfg.top_k)
+          scores         : fused scores aligned with topk_idxs
+          raw_scores     : per-retriever {chunk_id: score}, useful for test-mode logging
+          plan           : the plan actually executed (returned for the caller)
+        """
+        from src.ranking.ranker import EnsembleRanker
+
+        if plan is None:
+            plan = self.select_plan(query)
+
+        active_names = [n for n in plan.active_retrievers() if n in self.retrievers_by_name]
+        if not active_names:
+            raise ValueError(
+                f"No requested retrievers available: plan wants {plan.active_retrievers()}, "
+                f"have {list(self.retrievers_by_name.keys())}"
+            )
+
+        pool_n = pool_size if pool_size is not None else max(
+            self.cfg.num_candidates, self.cfg.top_k + 10
+        )
+
+        raw_scores: Dict[str, Dict[int, float]] = {}
+        for name in active_names:
+            raw_scores[name] = self.retrievers_by_name[name].get_scores(query, pool_n, chunks)
+
+        # The ensemble ranker requires weights summing to 1.0. The plan stores
+        # "intended" weights (often already normalized) but we renormalize to
+        # be safe when callers supply custom plans.
+        active_weights = {n: plan.weights[n] for n in active_names if plan.weights.get(n, 0) > 0}
+        total = sum(active_weights.values())
+        if total <= 0:
+            raise ValueError(f"Plan {plan.name} has zero total weight on active retrievers")
+        active_weights = {k: v / total for k, v in active_weights.items()}
+
+        ranker = EnsembleRanker(
+            ensemble_method=self.cfg.ensemble_method,
+            weights=active_weights,
+            rrf_k=int(self.cfg.rrf_k),
+        )
+        ordered, scores = ranker.rank(raw_scores=raw_scores)
+        topk_idxs = filter_retrieved_chunks(self.cfg, chunks, ordered)
+        return topk_idxs, scores, raw_scores, plan

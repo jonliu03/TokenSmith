@@ -20,6 +20,7 @@ from src.preprocessing.chunking import DocumentChunker
 from src.query_enhancement import generate_hypothetical_document, contextualize_query
 from src.retriever import (
     filter_retrieved_chunks,
+    AdaptiveRetriever,
     BM25Retriever,
     FAISSRetriever,
     IndexKeywordRetriever,
@@ -52,6 +53,22 @@ def parse_args() -> argparse.Namespace:
         "--fast",
         action="store_true",
         help="enable cost-based query optimizer to select the cheapest retrieval plan per query"
+    )
+    parser.add_argument(
+        "--cost_model",
+        default="results/profiling/cost_model.json",
+        help="Path to the trained cost model (used when --fast is set; falls back to static lookup if missing)"
+    )
+    parser.add_argument(
+        "--optimizer_lookup",
+        default="results/profiling/lookup_table.json",
+        help="Path to the static lookup table used as a fallback under --fast"
+    )
+    parser.add_argument(
+        "--optimizer_lambda",
+        type=float,
+        default=None,
+        help="Override the trained cost model's lambda (utility = quality - lambda*lat/baseline)"
     )
 
     return parser.parse_args()
@@ -124,6 +141,7 @@ def get_answer(
     sources = artifacts["sources"]
     retrievers = artifacts["retrievers"]
     ranker = artifacts["ranker"]
+    adaptive_retriever: Optional[AdaptiveRetriever] = artifacts.get("adaptive_retriever")
     # Ensure these locals exist for all control flows to avoid UnboundLocalError
     ranked_chunks: List[str] = []
     topk_idxs: List[int] = []
@@ -149,31 +167,21 @@ def get_answer(
         pool_n = max(cfg.num_candidates, cfg.top_k + 10)
         raw_scores: Dict[str, Dict[int, float]] = {}
 
-        # When --fast mode is enabled, the optimizer selects which
-        # retrievers to run and what weights to use per query.
-        if optimizer is not None:
-            plan = optimizer.select_plan(question)
-            active_names = set(plan.active_retrievers())
-            active_retrievers = [r for r in retrievers if r.name in active_names]
-            plan_ranker = EnsembleRanker(
-                ensemble_method=cfg.ensemble_method,
-                weights={k: v for k, v in plan.weights.items() if v > 0},
-                rrf_k=int(cfg.rrf_k),
+        # When --fast mode is enabled, AdaptiveRetriever asks the optimizer
+        # which subset of retrievers to run and fuses them with plan-specific
+        # weights. Otherwise we stick with the default full ensemble.
+        if adaptive_retriever is not None and optimizer is not None:
+            topk_idxs, scores, raw_scores, plan = adaptive_retriever.retrieve(
+                retrieval_query, chunks, pool_size=pool_n,
             )
             plan_rerank_mode = "cross_encoder" if plan.rerank else ""
         else:
-            active_retrievers = retrievers
-            plan_ranker = ranker
+            for retriever in retrievers:
+                raw_scores[retriever.name] = retriever.get_scores(retrieval_query, pool_n, chunks)
+            ordered, scores = ranker.rank(raw_scores=raw_scores)
+            topk_idxs = filter_retrieved_chunks(cfg, chunks, ordered)
             plan_rerank_mode = cfg.rerank_mode
 
-        for retriever in active_retrievers:
-            raw_scores[retriever.name] = retriever.get_scores(retrieval_query, pool_n, chunks)
-
-        # Step 2: Ranking
-        ordered, scores = plan_ranker.rank(raw_scores=raw_scores)
-        # print(f"Ordered candidate indices after ranking: {ordered[:cfg.top_k]}")
-        # print(f"Corresponding scores: {scores[:cfg.top_k]}")
-        topk_idxs = filter_retrieved_chunks(cfg, chunks, ordered)
         ranked_chunks = [chunks[i] for i in topk_idxs]
         # print(f"Top-{cfg.top_k} chunk indices after filtering: {topk_idxs}")
         # print("Len Ranked chunks:", len(ranked_chunks))
@@ -209,7 +217,7 @@ def get_answer(
                     "index_rank": index_ranks.get(idx, 0),
                 })
 
-        # Step 3: Final re-ranking (mode may be overridden by optimizer)
+        # Step 3: Final re-ranking (mode may be overridden by the selected plan)
         ranked_chunks = rerank(question, ranked_chunks, mode=plan_rerank_mode, top_n=cfg.rerank_top_k)
         # print("Reranked Chunks", type(ranked_chunks), len(ranked_chunks), type(ranked_chunks[0]) if ranked_chunks else "No chunks")
         # print("Example reranked chunk content:", ranked_chunks[0] if ranked_chunks else "No chunks after reranking")
@@ -322,11 +330,17 @@ def run_chat_session(args: argparse.Namespace, cfg: RAGConfig):
         print(f"ERROR: {e}. Run 'index' mode first.")
         sys.exit(1)
 
-    # Initialize query optimizer for --fast mode
+    # Initialize query optimizer for --fast mode. Prefer the trained cost model
+    # if it has been produced; otherwise fall back to the static lookup table.
     optimizer = None
     if getattr(args, "fast", False):
-        optimizer = QueryOptimizer()
-        print("Fast mode enabled: query optimizer will select retrieval plans per query.")
+        optimizer = QueryOptimizer(
+            lookup_path=getattr(args, "optimizer_lookup", None),
+            cost_model_path=getattr(args, "cost_model", None),
+            lambda_override=getattr(args, "optimizer_lambda", None),
+        )
+        artifacts["adaptive_retriever"] = AdaptiveRetriever(retrievers, cfg, optimizer=optimizer)
+        print(f"Fast mode enabled: optimizer={optimizer.mode}.")
 
     chat_history = []
     additional_log_info = {}
