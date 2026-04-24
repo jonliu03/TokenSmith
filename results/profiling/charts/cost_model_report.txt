@@ -1,0 +1,64 @@
+==============================================================================
+  TokenSmith Cost-Model Report (100% goal)
+==============================================================================
+
+1. MODEL CONFIG
+------------------------------------------------------------------------------
+  Candidate plans  : faiss_only, bm25_only, faiss_bm25, full_ensemble
+  # features       : 15
+  # training rows  : 88  (11 unique queries)
+  Ridge α          : 1.0
+  Utility λ        : 0.0
+  Baseline latency : 167.5ms (FAISS + rerank)
+  Baseline HR@10   : 0.6189
+
+2. LOO-CV GENERALIZATION
+------------------------------------------------------------------------------
+  Latency : RMSE=26.76ms  MAE=19.88ms  R²=+0.862
+  Quality : RMSE=0.1304   MAE=0.1055   R²=-0.148
+  Top-1 plan accuracy (on held-out queries): 0.273
+  Avg HR@10 recovered by predicted-best plan: 0.7156
+
+3. LEARNED COEFFICIENTS
+------------------------------------------------------------------------------
+  feature                         lat_w         q_w
+  token_count                    -0.670     -0.0011
+  content_token_count            +0.160     +0.0010
+  keyword_density                -7.017     +0.0167
+  avg_term_specificity          -12.828     -0.0088
+  has_comparison_word           +13.097     -0.0193
+  has_factual_starter            +3.488     +0.0323
+  has_explanation_starter        -4.207     +0.0112
+  qtype_keyword_heavy            +0.505     -0.0164
+  qtype_semantic                 -0.505     +0.0164
+  qtype_factual                  +0.000     +0.0000
+  plan_w_faiss                  -12.079     -0.0763
+  plan_w_bm25                   -31.443     -0.0838
+  plan_w_index_keywords         +43.523     +0.1602
+  plan_rerank                  +127.806     +0.0419
+  bias                          +72.621     +0.7198
+
+4. STATIC vs TRAINED PLAN SELECTION
+------------------------------------------------------------------------------
+  Query ID                   Static              Trained              Agreement
+  aggregation_grouping       faiss_bm25          full_ensemble               no
+  acid_properties            faiss_bm25          full_ensemble               no
+  bptree                     faiss_only          full_ensemble               no
+  fd_normalization           faiss_bm25          full_ensemble               no
+  sql_isolation              faiss_bm25          full_ensemble               no
+  primary_foreign_keys       faiss_bm25          full_ensemble               no
+  database_schema            faiss_bm25          full_ensemble               no
+  book_authors               faiss_only          full_ensemble               no
+  aries_atomicity            faiss_bm25          full_ensemble               no
+  oltp_vs_analytics          faiss_only          full_ensemble               no
+  lossy_decomposition        faiss_bm25          full_ensemble               no
+
+  Agreement rate: 0/11 = 0.0%
+
+5. ESTIMATED SERVED LATENCY (avg over benchmark)
+------------------------------------------------------------------------------
+  Baseline (FAISS + rerank)  :   167.5ms   HR@10=0.6189
+  Static lookup              :    36.4ms   HR@10=0.7064   reduction= 78.3%
+  Trained cost model         :    47.6ms   HR@10=0.7156   reduction= 71.6%
+
+==============================================================================
